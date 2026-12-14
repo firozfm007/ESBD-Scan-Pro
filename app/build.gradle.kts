@@ -11,7 +11,7 @@ android {
 
     defaultConfig {
         applicationId = "com.esolutionbd.esbdscanpro"
-        minSdk = 23
+        minSdk = 24
         targetSdk = 35
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
         versionCode = 3
