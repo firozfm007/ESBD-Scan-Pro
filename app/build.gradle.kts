@@ -12,6 +12,8 @@ android {
         applicationId = "com.esolutionbd.esbdscanpro"
         minSdk = 23
         targetSdk = 35
+        // Keep support for common 32-bit and 64-bit Android phones; omit emulator-only x86 ABIs.
+        ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
         versionCode = 2
         versionName = "1.1.0"
     }
