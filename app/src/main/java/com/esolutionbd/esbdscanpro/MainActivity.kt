@@ -8,6 +8,7 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
+import android.speech.tts.TextToSpeech
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
@@ -24,6 +25,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudUpload
@@ -88,6 +90,7 @@ class MainActivity : ComponentActivity() {
     private var aiError by mutableStateOf("")
     private var extractedText by mutableStateOf("")
     private var textBusy by mutableStateOf(false)
+    private var tts: TextToSpeech? = null
 
     private val scanner by lazy {
         val options = GmsDocumentScannerOptions.Builder()
@@ -157,6 +160,18 @@ class MainActivity : ComponentActivity() {
         if (uri != null) analyzeImage(uri)
     }
 
+    private val cameraCapture = registerForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
+        if (bitmap != null) {
+            try {
+                val imageFile = File(cacheDir, "camera_ai_${System.currentTimeMillis()}.jpg")
+                FileOutputStream(imageFile).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                analyzeImage(Uri.fromFile(imageFile))
+            } catch (e: Exception) {
+                aiError = "ক্যামেরার ছবি সংরক্ষণ করা যায়নি: " + (e.localizedMessage ?: "ত্রুটি")
+            }
+        }
+    }
+
     private val importPdfLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -165,6 +180,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        tts = TextToSpeech(this) { status ->
+            if (status == TextToSpeech.SUCCESS) tts?.language = Locale("bn", "BD")
+        }
         try {
             FirebaseApp.initializeApp(this)
             val appCheckFactory: AppCheckProviderFactory =
@@ -190,7 +208,9 @@ class MainActivity : ComponentActivity() {
                             ?.sortedByDescending { it.lastModified() } ?: emptyList()
                     },
                     onScan = ::startScan,
-                    onAiImage = { imagePicker.launch("image/*") },
+                    onAiCamera = { cameraCapture.launch(null) },
+                    onAiGallery = { imagePicker.launch("image/*") },
+                    onSpeak = ::speakText,
                     aiLabels = aiLabels,
                     aiBusy = aiBusy,
                     aiError = aiError,
@@ -218,6 +238,17 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    private fun speakText(value: String) {
+        if (value.isNotBlank()) tts?.speak(value, TextToSpeech.QUEUE_FLUSH, null, "esbd_speech")
+    }
+
+    override fun onDestroy() {
+        tts?.stop()
+        tts?.shutdown()
+        tts = null
+        super.onDestroy()
     }
 
     private fun analyzeImage(uri: Uri) {
@@ -261,8 +292,7 @@ class MainActivity : ComponentActivity() {
                 bitmap.recycle()
 
                 val model = Firebase.ai(
-                    backend = GenerativeBackend.googleAI(),
-                    useLimitedUseAppCheckTokens = true
+                    backend = GenerativeBackend.googleAI()
                 ).generativeModel("gemini-2.5-flash")
 
                 val prompt = content {
@@ -280,6 +310,7 @@ class MainActivity : ComponentActivity() {
                 val answer = response.text?.trim().orEmpty()
                 aiError = if (answer.isNotBlank()) "Gemini AI বিশ্লেষণ:\n\n$answer"
                     else "Gemini AI কোনো উত্তর দেয়নি।"
+                if (answer.isNotBlank()) speakText(answer)
             } catch (e: Exception) {
                 aiError = "Gemini AI সংযোগ ব্যর্থ: ${e.localizedMessage ?: "ইন্টারনেট বা App Check পরীক্ষা করুন"}"
             } finally {
@@ -495,7 +526,9 @@ private fun ScannerHome(
     message: String,
     documents: List<File>,
     onScan: () -> Unit,
-    onAiImage: () -> Unit,
+    onAiCamera: () -> Unit,
+    onAiGallery: () -> Unit,
+    onSpeak: (String) -> Unit,
     aiLabels: List<Pair<String, Float>>,
     aiBusy: Boolean,
     aiError: String,
@@ -524,7 +557,10 @@ private fun ScannerHome(
             text = {
                 Column {
                     if (aiBusy) { CircularProgressIndicator(); Text("ছবি বিশ্লেষণ হচ্ছে...", modifier = Modifier.padding(top = 8.dp)) }
-                    if (aiError.isNotBlank()) Text(aiError)
+                    if (aiError.isNotBlank()) {
+                        SelectionContainer { Text(aiError) }
+                        if (aiError.contains("বিশ্লেষণ")) TextButton(onClick = { onSpeak(aiError) }) { Text("শুনুন") }
+                    }
                     aiLabels.forEach { (name, confidence) ->
                         Text("$name — ${(confidence * 100).toInt()}%", modifier = Modifier.padding(vertical = 3.dp))
                     }
@@ -542,10 +578,12 @@ private fun ScannerHome(
                 if (textBusy) CircularProgressIndicator()
                 else {
                     val scrollState = androidx.compose.foundation.rememberScrollState()
-                    Text(
-                        extractedText,
-                        modifier = Modifier.heightIn(max = 420.dp).verticalScroll(scrollState)
-                    )
+                    Column {
+                        TextButton(onClick = { onSpeak(extractedText) }) { Text("লেখা শুনুন") }
+                        SelectionContainer {
+                            Text(extractedText, modifier = Modifier.heightIn(max = 420.dp).verticalScroll(scrollState))
+                        }
+                    }
                 }
             },
             confirmButton = { TextButton(onClick = onDismissText) { Text("বন্ধ") } }
@@ -604,15 +642,17 @@ private fun ScannerHome(
                     Text(if (bangla) "নতুন ডকুমেন্ট স্ক্যান" else "Scan New Document", fontWeight = FontWeight.Bold)
                 }
                 Spacer(Modifier.height(9.dp))
-                OutlinedButton(
-                    onClick = onAiImage,
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
-                ) {
-                    Icon(Icons.Default.Image, contentDescription = null)
-                    Spacer(Modifier.width(9.dp))
-                    Text(if (bangla) "AI দিয়ে ছবি/বস্তু শনাক্ত করুন" else "Identify an image with AI")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = onAiCamera, modifier = Modifier.weight(1f).height(46.dp), shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)) {
+                        Icon(Icons.Default.Image, contentDescription = null)
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (bangla) "ক্যামেরা" else "Camera")
+                    }
+                    OutlinedButton(onClick = onAiGallery, modifier = Modifier.weight(1f).height(46.dp), shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null)
+                        Spacer(Modifier.width(5.dp))
+                        Text(if (bangla) "গ্যালারি" else "Gallery")
+                    }
                 }
                 Spacer(Modifier.height(9.dp))
                 OutlinedButton(
