@@ -2,6 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("com.google.gms.google-services")
 }
 
 android {
@@ -12,10 +13,9 @@ android {
         applicationId = "com.esolutionbd.esbdscanpro"
         minSdk = 23
         targetSdk = 35
-        // Keep support for common 32-bit and 64-bit Android phones; omit emulator-only x86 ABIs.
         ndk { abiFilters += listOf("armeabi-v7a", "arm64-v8a") }
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     buildFeatures { compose = true }
@@ -26,10 +26,12 @@ android {
     kotlinOptions { jvmTarget = "17" }
 
     buildTypes {
+        getByName("debug") {
+            // Debug App Check provider is installed only in debug builds.
+        }
         getByName("release") {
             isMinifyEnabled = true
             isShrinkResources = true
-            // Sign with the standard debug key so the optimized APK can be installed directly.
             signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -50,10 +52,14 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.documentfile:documentfile:1.0.1")
+
+    implementation(platform("com.google.firebase:firebase-bom:35.3.0"))
+    implementation("com.google.firebase:firebase-ai")
+    implementation("com.google.firebase:firebase-appcheck-playintegrity")
+    debugImplementation("com.google.firebase:firebase-appcheck-debug")
+
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
-    // Bundled on-device image labeling: no API key, works offline
     implementation("com.google.mlkit:image-labeling:17.0.9")
-    // Bundled on-device Latin OCR: no API key, works offline
     implementation("com.google.mlkit:text-recognition:16.0.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
