@@ -69,7 +69,7 @@ import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.content
 import com.google.firebase.FirebaseApp
 import com.google.firebase.appcheck.FirebaseAppCheck
-import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
+import com.google.firebase.appcheck.AppCheckProviderFactory
 import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 
 private val Navy = Color(0xFF102B55)
@@ -167,10 +167,16 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         try {
             FirebaseApp.initializeApp(this)
-            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                if (BuildConfig.DEBUG) DebugAppCheckProviderFactory.getInstance()
-                else PlayIntegrityAppCheckProviderFactory.getInstance()
-            )
+            val appCheckFactory: AppCheckProviderFactory =
+                if (BuildConfig.DEBUG) {
+                    val factoryClass = Class.forName(
+                        "com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory"
+                    )
+                    factoryClass.getMethod("getInstance").invoke(null) as AppCheckProviderFactory
+                } else {
+                    PlayIntegrityAppCheckProviderFactory.getInstance()
+                }
+            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(appCheckFactory)
         } catch (e: Exception) {
             scanMessage = "Firebase প্রস্তুত করা যায়নি: ${e.localizedMessage ?: "Unknown error"}"
         }
@@ -257,7 +263,7 @@ class MainActivity : ComponentActivity() {
                 val model = Firebase.ai(
                     backend = GenerativeBackend.googleAI(),
                     useLimitedUseAppCheckTokens = true
-                ).generativeModel("gemini-3.6-flash")
+                ).generativeModel("gemini-2.5-flash")
 
                 val prompt = content {
                     text(
