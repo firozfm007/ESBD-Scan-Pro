@@ -1,9 +1,9 @@
 package com.esolutionbd.esbdscanpro
 
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.core.content.FileProvider
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
@@ -29,6 +30,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
@@ -66,22 +68,31 @@ class MainActivity : ComponentActivity() {
     ) { result ->
         if (result.resultCode == RESULT_OK) {
             val scan = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
-            val pdfUri = scan?.pdf?.uri
-            if (pdfUri != null) {
-                try {
-                    val docs = documentsDir()
-                    val name = "ESBD_Scan_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.pdf"
-                    val output = File(docs, name)
-                    contentResolver.openInputStream(pdfUri)?.use { input ->
-                        FileOutputStream(output).use { out -> input.copyTo(out) }
-                    }
-                    scanMessage = "স্ক্যান সফলভাবে সংরক্ষণ হয়েছে: $name"
-                    refreshDocuments++
-                } catch (e: Exception) {
-                    scanMessage = "ফাইল সংরক্ষণ করা যায়নি: ${e.localizedMessage ?: "Unknown error"}"
+            try {
+                val docs = documentsDir()
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+                var saved = 0
+
+                scan?.pdf?.uri?.let { pdfUri ->
+                    val pdfFile = File(docs, "ESBD_Scan_$stamp.pdf")
+                    copyUriToFile(pdfUri, pdfFile)
+                    saved++
                 }
-            } else {
-                scanMessage = "স্ক্যান সম্পন্ন হয়েছে, কিন্তু PDF পাওয়া যায়নি।"
+
+                scan?.pages?.forEachIndexed { index, page ->
+                    val jpgFile = File(docs, "ESBD_Scan_${stamp}_Page_${index + 1}.jpg")
+                    copyUriToFile(page.imageUri, jpgFile)
+                    saved++
+                }
+
+                scanMessage = if (saved > 0) {
+                    "স্ক্যান সফল! PDF এবং JPG ফাইল সংরক্ষণ করা হয়েছে।"
+                } else {
+                    "স্ক্যান সম্পন্ন হয়েছে, কিন্তু কোনো ফাইল পাওয়া যায়নি।"
+                }
+                refreshDocuments++
+            } catch (e: Exception) {
+                scanMessage = "ফাইল সংরক্ষণ করা যায়নি: ${e.localizedMessage ?: "Unknown error"}"
             }
         } else {
             scanMessage = "স্ক্যান বাতিল করা হয়েছে।"
@@ -89,7 +100,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private val backupLauncher = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/pdf")
+        ActivityResultContracts.CreateDocument("*/*")
     ) { uri ->
         val source = pendingBackup
         if (uri != null && source != null) {
@@ -97,12 +108,18 @@ class MainActivity : ComponentActivity() {
                 contentResolver.openOutputStream(uri)?.use { output ->
                     FileInputStream(source).use { input -> input.copyTo(output) }
                 }
-                scanMessage = "Backup ফাইল নির্বাচিত স্থানে সংরক্ষণ হয়েছে। Google Drive নির্বাচন করলে Drive-এ থাকবে।"
+                scanMessage = "ফাইল নির্বাচিত স্থানে Backup হয়েছে।"
             } catch (e: Exception) {
                 scanMessage = "Backup ব্যর্থ: ${e.localizedMessage ?: "Unknown error"}"
             }
         }
         pendingBackup = null
+    }
+
+    private val importPdfLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) importPdf(uri)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -113,10 +130,11 @@ class MainActivity : ComponentActivity() {
                     message = scanMessage,
                     documents = remember(refreshDocuments) {
                         documentsDir().listFiles()
-                            ?.filter { it.extension.equals("pdf", true) }
+                            ?.filter { it.isFile && (it.extension.equals("pdf", true) || it.extension.equals("jpg", true) || it.extension.equals("jpeg", true)) }
                             ?.sortedByDescending { it.lastModified() } ?: emptyList()
                     },
                     onScan = ::startScan,
+                    onImportPdf = { importPdfLauncher.launch(arrayOf("application/pdf")) },
                     onBackup = ::backupFile,
                     onShare = ::shareFile,
                     onDelete = ::deleteFile,
@@ -129,6 +147,12 @@ class MainActivity : ComponentActivity() {
 
     private fun documentsDir(): File = File(filesDir, "Scans").apply { mkdirs() }
 
+    private fun copyUriToFile(uri: Uri, destination: File) {
+        contentResolver.openInputStream(uri)?.use { input ->
+            FileOutputStream(destination).use { output -> input.copyTo(output) }
+        } ?: throw IllegalStateException("ফাইল পড়া যায়নি")
+    }
+
     private fun startScan() {
         scanMessage = "স্ক্যানার চালু হচ্ছে..."
         scanner.getStartScanIntent(this)
@@ -140,20 +164,43 @@ class MainActivity : ComponentActivity() {
             }
     }
 
+    private fun importPdf(uri: Uri) {
+        try {
+            val displayName = contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                } ?: "Imported_${System.currentTimeMillis()}.pdf"
+            val safeName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                .let { if (it.lowercase(Locale.US).endsWith(".pdf")) it else "$it.pdf" }
+            val destination = File(documentsDir(), "${System.currentTimeMillis()}_$safeName")
+            copyUriToFile(uri, destination)
+            refreshDocuments++
+            scanMessage = "PDF অ্যাপে যুক্ত হয়েছে: $safeName"
+        } catch (e: Exception) {
+            scanMessage = "PDF যুক্ত করা যায়নি: ${e.localizedMessage ?: "Unknown error"}"
+        }
+    }
+
     private fun backupFile(file: File) {
         pendingBackup = file
         backupLauncher.launch(file.name)
     }
 
+    private fun fileUri(file: File) =
+        FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+
+    private fun mimeType(file: File): String =
+        if (file.extension.equals("jpg", true) || file.extension.equals("jpeg", true)) "image/jpeg" else "application/pdf"
+
     private fun shareFile(file: File) {
         try {
-            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val uri = fileUri(file)
             val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "application/pdf"
+                type = mimeType(file)
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(intent, "Share PDF"))
+            startActivity(Intent.createChooser(intent, "Share file"))
         } catch (e: Exception) {
             scanMessage = "শেয়ার করা যায়নি: ${e.localizedMessage ?: "Unknown error"}"
         }
@@ -161,14 +208,14 @@ class MainActivity : ComponentActivity() {
 
     private fun openFile(file: File) {
         try {
-            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val uri = fileUri(file)
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/pdf")
+                setDataAndType(uri, mimeType(file))
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            startActivity(Intent.createChooser(intent, "Open PDF"))
+            startActivity(Intent.createChooser(intent, if (mimeType(file) == "application/pdf") "Open PDF" else "Open image"))
         } catch (e: Exception) {
-            scanMessage = "PDF খোলার অ্যাপ পাওয়া যায়নি অথবা ফাইল খোলা যায়নি।"
+            scanMessage = "ফাইল খোলার উপযুক্ত অ্যাপ পাওয়া যায়নি।"
         }
     }
 
@@ -185,6 +232,7 @@ private fun ScannerHome(
     message: String,
     documents: List<File>,
     onScan: () -> Unit,
+    onImportPdf: () -> Unit,
     onBackup: (File) -> Unit,
     onShare: (File) -> Unit,
     onDelete: (File) -> Unit,
@@ -214,17 +262,28 @@ private fun ScannerHome(
                 }
                 Spacer(Modifier.height(24.dp))
                 Text(if (bangla) "কাগজ থেকে ডিজিটাল—সহজেই" else "Paper to digital, made simple", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
-                Text(if (bangla) "ডকুমেন্ট স্ক্যান করুন, PDF হিসেবে সংরক্ষণ করুন।" else "Scan documents and save them as PDF.", color = Color(0xFFD8E5F8), fontSize = 13.sp)
-                Spacer(Modifier.height(20.dp))
+                Text(if (bangla) "ডকুমেন্ট স্ক্যান করুন, PDF ও JPG হিসেবে সংরক্ষণ করুন।" else "Scan documents and save as PDF or JPG.", color = Color(0xFFD8E5F8), fontSize = 13.sp)
+                Spacer(Modifier.height(16.dp))
                 Button(
                     onClick = onScan,
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = Navy)
                 ) {
                     Icon(Icons.Default.DocumentScanner, contentDescription = null)
                     Spacer(Modifier.width(10.dp))
                     Text(if (bangla) "নতুন ডকুমেন্ট স্ক্যান" else "Scan New Document", fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(9.dp))
+                OutlinedButton(
+                    onClick = onImportPdf,
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
+                ) {
+                    Icon(Icons.Default.PictureAsPdf, contentDescription = null)
+                    Spacer(Modifier.width(9.dp))
+                    Text(if (bangla) "ফোন থেকে PDF খুলুন" else "Open PDF from phone")
                 }
             }
             if (message.isNotBlank()) {
@@ -238,21 +297,21 @@ private fun ScannerHome(
                 }
             }
             Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 18.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(if (bangla) "আমার ডকুমেন্ট" else "My Documents", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Navy)
-                    Text(if (bangla) "এই ডিভাইসে সংরক্ষিত স্ক্যান" else "Scans saved on this device", fontSize = 12.sp, color = Color.Gray)
+                    Text(if (bangla) "PDF ও JPG ফাইল" else "PDF and JPG files", fontSize = 12.sp, color = Color.Gray)
                 }
-                Text("${documents.size} PDF", color = Blue, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                Text("${documents.size} Files", color = Blue, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
             }
             if (documents.isEmpty()) {
                 Column(Modifier.fillMaxSize().padding(30.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
                     Icon(Icons.Default.FolderOpen, contentDescription = null, tint = Color(0xFF9AAAC2), modifier = Modifier.size(54.dp))
                     Spacer(Modifier.height(12.dp))
-                    Text(if (bangla) "এখনো কোনো স্ক্যান নেই" else "No scans yet", color = Navy, fontWeight = FontWeight.SemiBold)
-                    Text(if (bangla) "উপরের বাটনে চাপ দিয়ে প্রথম ডকুমেন্ট স্ক্যান করুন।" else "Tap the button above to scan your first document.", color = Color.Gray, fontSize = 12.sp)
+                    Text(if (bangla) "এখনো কোনো ডকুমেন্ট নেই" else "No documents yet", color = Navy, fontWeight = FontWeight.SemiBold)
+                    Text(if (bangla) "স্ক্যান করুন অথবা ফোন থেকে PDF খুলুন।" else "Scan a document or open a PDF from your phone.", color = Color.Gray, fontSize = 12.sp)
                 }
             } else {
                 LazyColumn(contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -274,15 +333,18 @@ private fun DocumentRow(
     onDelete: (File) -> Unit,
     onOpen: (File) -> Unit
 ) {
+    val isJpg = file.extension.equals("jpg", true) || file.extension.equals("jpeg", true)
     Card(shape = RoundedCornerShape(14.dp), colors = CardDefaults.cardColors(containerColor = Color.White), modifier = Modifier.fillMaxWidth()) {
-        Row(modifier = Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
-            Surface(color = Color(0xFFFFEEEE), shape = RoundedCornerShape(10.dp), modifier = Modifier.size(44.dp)) {
-                Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = Color(0xFFD64545)) }
+        Row(modifier = Modifier.padding(11.dp), verticalAlignment = Alignment.CenterVertically) {
+            Surface(color = if (isJpg) Color(0xFFE8F3FF) else Color(0xFFFFEEEE), shape = RoundedCornerShape(10.dp), modifier = Modifier.size(42.dp)) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(if (isJpg) Icons.Default.Image else Icons.Default.PictureAsPdf, contentDescription = null, tint = if (isJpg) Blue else Color(0xFFD64545))
+                }
             }
-            Spacer(Modifier.width(12.dp))
+            Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f).clickable { onOpen(file) }) {
-                Text(file.name, color = Navy, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 1)
-                Text("${file.length() / 1024} KB · ${SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(file.lastModified()))}", color = Color.Gray, fontSize = 10.sp)
+                Text(file.name, color = Navy, fontWeight = FontWeight.SemiBold, fontSize = 12.sp, maxLines = 1)
+                Text("${if (isJpg) "JPG" else "PDF"} · ${file.length() / 1024} KB · ${SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(file.lastModified()))}", color = Color.Gray, fontSize = 9.sp)
             }
             IconButton(onClick = { onBackup(file) }) { Icon(Icons.Default.CloudUpload, contentDescription = "Backup", tint = Blue) }
             IconButton(onClick = { onShare(file) }) { Icon(Icons.Default.Share, contentDescription = "Share", tint = Blue) }
