@@ -4,8 +4,10 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
@@ -15,6 +17,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudUpload
@@ -26,6 +29,10 @@ import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -46,6 +53,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private val Navy = Color(0xFF102B55)
 private val Blue = Color(0xFF2563EB)
@@ -57,6 +66,7 @@ class MainActivity : ComponentActivity() {
     private var pendingBackup by mutableStateOf<File?>(null)
     private var pendingExport by mutableStateOf<File?>(null)
     private var exportMode by mutableStateOf("")
+    private var previewFile by mutableStateOf<File?>(null)
 
     private val scanner by lazy {
         val options = GmsDocumentScannerOptions.Builder()
@@ -144,7 +154,9 @@ class MainActivity : ComponentActivity() {
                     onBackup = ::chooseBackup,
                     onShare = ::chooseShare,
                     onDelete = ::deleteFile,
-                    onOpen = ::openFile,
+                    onOpen = { previewFile = it },
+                    previewFile = previewFile,
+                    onClosePreview = { previewFile = null },
                     onClearMessage = { scanMessage = "" },
                     exportRequest = pendingExport,
                     exportMode = exportMode,
@@ -331,12 +343,17 @@ private fun ScannerHome(
     onShare: (File) -> Unit,
     onDelete: (File) -> Unit,
     onOpen: (File) -> Unit,
+    previewFile: File?,
+    onClosePreview: () -> Unit,
     onClearMessage: () -> Unit,
     exportRequest: File?,
     exportMode: String,
     onExportChoice: (String) -> Unit,
     onDismissExport: () -> Unit
 ) {
+    if (previewFile != null) {
+        PdfPreviewDialog(file = previewFile, onDismiss = onClosePreview)
+    }
     if (exportRequest != null) {
         AlertDialog(
             onDismissRequest = onDismissExport,
@@ -461,6 +478,104 @@ private fun DocumentRow(
             IconButton(onClick = { onBackup(file) }) { Icon(Icons.Default.CloudUpload, contentDescription = "Backup", tint = Blue) }
             IconButton(onClick = { onShare(file) }) { Icon(Icons.Default.Share, contentDescription = "Share", tint = Blue) }
             IconButton(onClick = { onDelete(file) }) { Icon(Icons.Default.Delete, contentDescription = "Delete", tint = Color.Gray) }
+        }
+    }
+}
+
+
+@Composable
+private fun PdfPreviewDialog(file: File, onDismiss: () -> Unit) {
+    var pageBitmaps by remember(file) { mutableStateOf<List<Bitmap>>(emptyList()) }
+    var loading by remember(file) { mutableStateOf(true) }
+    var error by remember(file) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(file) {
+        loading = true
+        error = null
+        val result = withContext(Dispatchers.IO) {
+            try {
+                val pages = mutableListOf<Bitmap>()
+                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+                    PdfRenderer(descriptor).use { renderer ->
+                        for (index in 0 until renderer.pageCount) {
+                            renderer.openPage(index).use { page ->
+                                val targetWidth = 1400
+                                val targetHeight = (targetWidth.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
+                                val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+                                bitmap.eraseColor(android.graphics.Color.WHITE)
+                                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                pages.add(bitmap)
+                            }
+                        }
+                    }
+                }
+                Pair(pages.toList(), null as String?)
+            } catch (e: Exception) {
+                Pair(emptyList(), e.localizedMessage ?: "PDF খোলা যায়নি")
+            }
+        }
+        pageBitmaps = result.first
+        error = result.second
+        loading = false
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize().padding(8.dp),
+            color = Color(0xFFF3F6FB),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth().background(Navy).padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(file.name, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(if (pageBitmaps.isNotEmpty()) "${pageBitmaps.size} পৃষ্ঠা" else "PDF Preview", color = Color(0xFFD8E5F8), fontSize = 12.sp)
+                    }
+                    TextButton(onClick = onDismiss) { Text("বন্ধ করুন", color = Color.White) }
+                }
+                when {
+                    loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = Blue)
+                            Spacer(Modifier.height(12.dp))
+                            Text("PDF লোড হচ্ছে...", color = Navy)
+                        }
+                    }
+                    error != null -> Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+                        Text("PDF দেখা যাচ্ছে না: $error", color = Color(0xFFB91C1C))
+                    }
+                    else -> LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(pageBitmaps.size) { index ->
+                            Column {
+                                Text("পৃষ্ঠা ${index + 1}", color = Navy, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Spacer(Modifier.height(5.dp))
+                                Card(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(6.dp),
+                                    colors = CardDefaults.cardColors(containerColor = Color.White)
+                                ) {
+                                    Image(
+                                        bitmap = pageBitmaps[index].asImageBitmap(),
+                                        contentDescription = "PDF page ${index + 1}",
+                                        modifier = Modifier.fillMaxWidth(),
+                                        contentScale = ContentScale.FillWidth
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
