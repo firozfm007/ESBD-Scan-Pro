@@ -22,6 +22,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -471,10 +472,12 @@ private fun ScannerHome(
             title = { Text("ডকুমেন্ট থেকে পাওয়া লেখা") },
             text = {
                 if (textBusy) CircularProgressIndicator()
-                else androidx.compose.foundation.rememberScrollState().let { scroll ->
-                    androidx.compose.foundation.verticalScroll(scroll).let { scrollMod ->
-                        Text(extractedText, modifier = Modifier.heightIn(max = 420.dp).then(scrollMod))
-                    }
+                else {
+                    val scrollState = androidx.compose.foundation.rememberScrollState()
+                    Text(
+                        extractedText,
+                        modifier = Modifier.heightIn(max = 420.dp).verticalScroll(scrollState)
+                    )
                 }
             },
             confirmButton = { TextButton(onClick = onDismissText) { Text("বন্ধ") } }
