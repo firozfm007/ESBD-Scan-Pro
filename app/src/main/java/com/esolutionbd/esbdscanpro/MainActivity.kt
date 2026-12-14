@@ -12,6 +12,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.label.ImageLabeling
+import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -67,6 +72,11 @@ class MainActivity : ComponentActivity() {
     private var pendingExport by mutableStateOf<File?>(null)
     private var exportMode by mutableStateOf("")
     private var previewFile by mutableStateOf<File?>(null)
+    private var aiLabels by mutableStateOf<List<Pair<String, Float>>>(emptyList())
+    private var aiBusy by mutableStateOf(false)
+    private var aiError by mutableStateOf("")
+    private var extractedText by mutableStateOf("")
+    private var textBusy by mutableStateOf(false)
 
     private val scanner by lazy {
         val options = GmsDocumentScannerOptions.Builder()
@@ -132,6 +142,10 @@ class MainActivity : ComponentActivity() {
         pendingBackup = null
     }
 
+    private val imagePicker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) analyzeImage(uri)
+    }
+
     private val importPdfLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -150,6 +164,15 @@ class MainActivity : ComponentActivity() {
                             ?.sortedByDescending { it.lastModified() } ?: emptyList()
                     },
                     onScan = ::startScan,
+                    onAiImage = { imagePicker.launch("image/*") },
+                    aiLabels = aiLabels,
+                    aiBusy = aiBusy,
+                    aiError = aiError,
+                    onDismissAi = { aiLabels = emptyList(); aiError = "" },
+                    extractedText = extractedText,
+                    textBusy = textBusy,
+                    onReadPdfText = ::readPdfText,
+                    onDismissText = { extractedText = "" },
                     onImportPdf = { importPdfLauncher.launch(arrayOf("application/pdf")) },
                     onBackup = ::chooseBackup,
                     onShare = ::chooseShare,
@@ -169,6 +192,71 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    private fun analyzeImage(uri: Uri) {
+        aiBusy = true
+        aiError = ""
+        aiLabels = emptyList()
+        try {
+            val image = InputImage.fromFilePath(this, uri)
+            val labeler = ImageLabeling.getClient(ImageLabelerOptions.Builder().setConfidenceThreshold(0.35f).build())
+            labeler.process(image)
+                .addOnSuccessListener { labels ->
+                    aiLabels = labels.sortedByDescending { it.confidence }.take(8).map { it.text to it.confidence }
+                    if (aiLabels.isEmpty()) aiError = "ছবিতে পরিচিত কোনো বস্তু শনাক্ত করা যায়নি।"
+                    aiBusy = false
+                    labeler.close()
+                }
+                .addOnFailureListener { e ->
+                    aiError = e.localizedMessage ?: "ছবি বিশ্লেষণ করা যায়নি।"
+                    aiBusy = false
+                    labeler.close()
+                }
+        } catch (e: Exception) {
+            aiError = e.localizedMessage ?: "ছবি খোলা যায়নি।"
+            aiBusy = false
+        }
+    }
+
+    private fun readPdfText(file: File) {
+        textBusy = true
+        extractedText = ""
+        Thread {
+            val output = StringBuilder()
+            try {
+                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+                    PdfRenderer(descriptor).use { renderer ->
+                        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                        for (index in 0 until renderer.pageCount) {
+                            val pageBitmap = renderer.openPage(index).use { page ->
+                                val w = 1800
+                                val h = (w.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
+                                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
+                                    bmp.eraseColor(android.graphics.Color.WHITE)
+                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                                }
+                            }
+                            val latch = java.util.concurrent.CountDownLatch(1)
+                            var pageText = ""
+                            recognizer.process(InputImage.fromBitmap(pageBitmap, 0))
+                                .addOnSuccessListener { pageText = it.text }
+                                .addOnCompleteListener { latch.countDown() }
+                            latch.await(60, java.util.concurrent.TimeUnit.SECONDS)
+                            output.append("\n--- Page ${index + 1} ---\n").append(pageText).append("\n")
+                            pageBitmap.recycle()
+                        }
+                        recognizer.close()
+                    }
+                }
+            } catch (e: Exception) {
+                output.append("\nপড়া যায়নি: ").append(e.localizedMessage ?: "Unknown error")
+            }
+            runOnUiThread {
+                extractedText = if (output.isBlank()) "কোনো লেখা শনাক্ত হয়নি।" else output.toString()
+                textBusy = false
+            }
+        }.start()
     }
 
     private fun documentsDir(): File = File(filesDir, "Scans").apply { mkdirs() }
@@ -338,6 +426,15 @@ private fun ScannerHome(
     message: String,
     documents: List<File>,
     onScan: () -> Unit,
+    onAiImage: () -> Unit,
+    aiLabels: List<Pair<String, Float>>,
+    aiBusy: Boolean,
+    aiError: String,
+    onDismissAi: () -> Unit,
+    extractedText: String,
+    textBusy: Boolean,
+    onReadPdfText: (File) -> Unit,
+    onDismissText: () -> Unit,
     onImportPdf: () -> Unit,
     onBackup: (File) -> Unit,
     onShare: (File) -> Unit,
@@ -351,8 +448,40 @@ private fun ScannerHome(
     onExportChoice: (String) -> Unit,
     onDismissExport: () -> Unit
 ) {
+    if (aiBusy || aiLabels.isNotEmpty() || aiError.isNotBlank()) {
+        AlertDialog(
+            onDismissRequest = onDismissAi,
+            title = { Text("AI ছবি শনাক্তকরণ") },
+            text = {
+                Column {
+                    if (aiBusy) { CircularProgressIndicator(); Text("ছবি বিশ্লেষণ হচ্ছে...", modifier = Modifier.padding(top = 8.dp)) }
+                    if (aiError.isNotBlank()) Text(aiError)
+                    aiLabels.forEach { (name, confidence) ->
+                        Text("$name — ${(confidence * 100).toInt()}%", modifier = Modifier.padding(vertical = 3.dp))
+                    }
+                    if (aiLabels.isNotEmpty()) Text("এটি অন-ডিভাইস মডেলের অনুমান; সবসময় সঠিক নাও হতে পারে।", color = Color.Gray, fontSize = 11.sp)
+                }
+            },
+            confirmButton = { TextButton(onClick = onDismissAi) { Text("বন্ধ") } }
+        )
+    }
+    if (extractedText.isNotBlank() || textBusy) {
+        AlertDialog(
+            onDismissRequest = onDismissText,
+            title = { Text("ডকুমেন্ট থেকে পাওয়া লেখা") },
+            text = {
+                if (textBusy) CircularProgressIndicator()
+                else androidx.compose.foundation.rememberScrollState().let { scroll ->
+                    androidx.compose.foundation.verticalScroll(scroll).let { scrollMod ->
+                        Text(extractedText, modifier = Modifier.heightIn(max = 420.dp).then(scrollMod))
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = onDismissText) { Text("বন্ধ") } }
+        )
+    }
     if (previewFile != null) {
-        PdfPreviewDialog(file = previewFile, onDismiss = onClosePreview)
+        PdfPreviewDialog(file = previewFile, onDismiss = onClosePreview, onReadText = onReadPdfText)
     }
     if (exportRequest != null) {
         AlertDialog(
@@ -402,6 +531,17 @@ private fun ScannerHome(
                     Icon(Icons.Default.DocumentScanner, contentDescription = null)
                     Spacer(Modifier.width(10.dp))
                     Text(if (bangla) "নতুন ডকুমেন্ট স্ক্যান" else "Scan New Document", fontWeight = FontWeight.Bold)
+                }
+                Spacer(Modifier.height(9.dp))
+                OutlinedButton(
+                    onClick = onAiImage,
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Color.White)
+                ) {
+                    Icon(Icons.Default.Image, contentDescription = null)
+                    Spacer(Modifier.width(9.dp))
+                    Text(if (bangla) "AI দিয়ে ছবি/বস্তু শনাক্ত করুন" else "Identify an image with AI")
                 }
                 Spacer(Modifier.height(9.dp))
                 OutlinedButton(
@@ -484,7 +624,7 @@ private fun DocumentRow(
 
 
 @Composable
-private fun PdfPreviewDialog(file: File, onDismiss: () -> Unit) {
+private fun PdfPreviewDialog(file: File, onDismiss: () -> Unit, onReadText: (File) -> Unit) {
     var pageBitmaps by remember(file) { mutableStateOf<List<Bitmap>>(emptyList()) }
     var loading by remember(file) { mutableStateOf(true) }
     var error by remember(file) { mutableStateOf<String?>(null) }
@@ -537,7 +677,8 @@ private fun PdfPreviewDialog(file: File, onDismiss: () -> Unit) {
                         Text(file.name, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
                         Text(if (pageBitmaps.isNotEmpty()) "${pageBitmaps.size} পৃষ্ঠা" else "PDF Preview", color = Color(0xFFD8E5F8), fontSize = 12.sp)
                     }
-                    TextButton(onClick = onDismiss) { Text("বন্ধ করুন", color = Color.White) }
+                    TextButton(onClick = { onReadText(file) }) { Text("লেখা পড়ুন", color = Color.White) }
+                    TextButton(onClick = onDismiss) { Text("বন্ধ", color = Color.White) }
                 }
                 when {
                     loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
