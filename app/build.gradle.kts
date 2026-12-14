@@ -36,5 +36,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
+    // Bundled on-device image labeling: no API key, works offline
+    implementation("com.google.mlkit:image-labeling:17.0.9")
+    // Bundled on-device Latin OCR: no API key, works offline
+    implementation("com.google.mlkit:text-recognition:16.0.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
