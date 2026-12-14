@@ -26,13 +26,23 @@ jobs:
         with:
           gradle-version: '8.9'
 
+      - name: Add Firebase configuration securely
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          test -n "$GOOGLE_SERVICES_JSON"
+          printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+
       - name: Build optimized release APK
         run: gradle --no-daemon assembleRelease
+
+      - name: Rename APK
+        run: cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/ESBD_Scan_Pro.apk
 
       - name: Upload optimized APK
         uses: actions/upload-artifact@v4
         with:
-          name: ESBD-Scan-Pro-optimized-APK
-          path: app/build/outputs/apk/release/app-release.apk
+          name: ESBD_Scan_Pro
+          path: app/build/outputs/apk/release/ESBD_Scan_Pro.apk
           if-no-files-found: error
           retention-days: 14
