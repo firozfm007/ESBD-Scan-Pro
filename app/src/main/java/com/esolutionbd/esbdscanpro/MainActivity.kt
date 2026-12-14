@@ -40,6 +40,8 @@ import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 private val Navy = Color(0xFF102B55)
 private val Blue = Color(0xFF2563EB)
@@ -49,6 +51,8 @@ class MainActivity : ComponentActivity() {
     private var scanMessage by mutableStateOf("")
     private var refreshDocuments by mutableIntStateOf(0)
     private var pendingBackup by mutableStateOf<File?>(null)
+    private var pendingExport by mutableStateOf<File?>(null)
+    private var exportMode by mutableStateOf("")
 
     private val scanner by lazy {
         val options = GmsDocumentScannerOptions.Builder()
@@ -71,22 +75,20 @@ class MainActivity : ComponentActivity() {
             try {
                 val docs = documentsDir()
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-                var saved = 0
-
+                var saved = false
                 scan?.pdf?.uri?.let { pdfUri ->
                     val pdfFile = File(docs, "ESBD_Scan_$stamp.pdf")
                     copyUriToFile(pdfUri, pdfFile)
-                    saved++
+                    val pageDir = File(docs, ".ESBD_Scan_$stamp").apply { mkdirs() }
+                    scan.pages?.forEachIndexed { index, page ->
+                        val jpgFile = File(pageDir, "Page_${index + 1}.jpg")
+                        copyUriToFile(page.imageUri, jpgFile)
+                    }
+                    saved = true
                 }
 
-                scan?.pages?.forEachIndexed { index, page ->
-                    val jpgFile = File(docs, "ESBD_Scan_${stamp}_Page_${index + 1}.jpg")
-                    copyUriToFile(page.imageUri, jpgFile)
-                    saved++
-                }
-
-                scanMessage = if (saved > 0) {
-                    "স্ক্যান সফল! PDF এবং JPG ফাইল সংরক্ষণ করা হয়েছে।"
+                scanMessage = if (saved) {
+                    "স্ক্যান সফল! একটি ডকুমেন্ট সংরক্ষণ করা হয়েছে। PDF/JPG বেছে সেভ বা শেয়ার করুন।"
                 } else {
                     "স্ক্যান সম্পন্ন হয়েছে, কিন্তু কোনো ফাইল পাওয়া যায়নি।"
                 }
@@ -130,16 +132,24 @@ class MainActivity : ComponentActivity() {
                     message = scanMessage,
                     documents = remember(refreshDocuments) {
                         documentsDir().listFiles()
-                            ?.filter { it.isFile && (it.extension.equals("pdf", true) || it.extension.equals("jpg", true) || it.extension.equals("jpeg", true)) }
+                            ?.filter { it.isFile && it.extension.equals("pdf", true) }
                             ?.sortedByDescending { it.lastModified() } ?: emptyList()
                     },
                     onScan = ::startScan,
                     onImportPdf = { importPdfLauncher.launch(arrayOf("application/pdf")) },
-                    onBackup = ::backupFile,
-                    onShare = ::shareFile,
+                    onBackup = ::chooseBackup,
+                    onShare = ::chooseShare,
                     onDelete = ::deleteFile,
                     onOpen = ::openFile,
-                    onClearMessage = { scanMessage = "" }
+                    onClearMessage = { scanMessage = "" },
+                    exportRequest = pendingExport,
+                    exportMode = exportMode,
+                    onExportChoice = { format ->
+                        pendingExport?.let { exportDocument(it, format, exportMode) }
+                        pendingExport = null
+                        exportMode = ""
+                    },
+                    onDismissExport = { pendingExport = null; exportMode = "" }
                 )
             }
         }
@@ -181,9 +191,58 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun backupFile(file: File) {
-        pendingBackup = file
-        backupLauncher.launch(file.name)
+    private fun chooseBackup(file: File) {
+        pendingExport = file
+        exportMode = "save"
+    }
+
+    private fun chooseShare(file: File) {
+        pendingExport = file
+        exportMode = "share"
+    }
+
+    private fun exportDocument(pdf: File, format: String, mode: String) {
+        val pageDir = File(documentsDir(), ".${pdf.nameWithoutExtension}")
+        val jpgs = pageDir.listFiles()?.filter { it.isFile && it.extension.equals("jpg", true) }?.sortedBy { it.name } ?: emptyList()
+        if (format == "pdf") {
+            if (mode == "save") {
+                pendingBackup = pdf
+                backupLauncher.launch(pdf.name)
+            } else shareFile(pdf)
+            return
+        }
+        if (jpgs.isEmpty()) {
+            scanMessage = "এই ডকুমেন্টের JPG পেজ পাওয়া যায়নি।"
+            return
+        }
+        if (mode == "share") {
+            try {
+                val uris = jpgs.map { fileUri(it) }
+                val intent = if (uris.size == 1) Intent(Intent.ACTION_SEND) else Intent(Intent.ACTION_SEND_MULTIPLE)
+                intent.type = "image/jpeg"
+                if (uris.size == 1) intent.putExtra(Intent.EXTRA_STREAM, uris.first())
+                else intent.putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                startActivity(Intent.createChooser(intent, "Share JPG pages"))
+            } catch (e: Exception) {
+                scanMessage = "JPG শেয়ার করা যায়নি: ${e.localizedMessage ?: "Unknown error"}"
+            }
+        } else {
+            try {
+                val zip = File(cacheDir, "${pdf.nameWithoutExtension}_JPG_Pages.zip")
+                ZipOutputStream(FileOutputStream(zip)).use { out ->
+                    jpgs.forEach { jpg ->
+                        out.putNextEntry(ZipEntry(jpg.name))
+                        FileInputStream(jpg).use { it.copyTo(out) }
+                        out.closeEntry()
+                    }
+                }
+                pendingBackup = zip
+                backupLauncher.launch(zip.name)
+            } catch (e: Exception) {
+                scanMessage = "JPG তৈরি করা যায়নি: ${e.localizedMessage ?: "Unknown error"}"
+            }
+        }
     }
 
     private fun fileUri(file: File) =
@@ -237,8 +296,26 @@ private fun ScannerHome(
     onShare: (File) -> Unit,
     onDelete: (File) -> Unit,
     onOpen: (File) -> Unit,
-    onClearMessage: () -> Unit
+    onClearMessage: () -> Unit,
+    exportRequest: File?,
+    exportMode: String,
+    onExportChoice: (String) -> Unit,
+    onDismissExport: () -> Unit
 ) {
+    if (exportRequest != null) {
+        AlertDialog(
+            onDismissRequest = onDismissExport,
+            title = { Text(if (exportMode == "share") "কোন ফরম্যাট শেয়ার করবেন?" else "কোন ফরম্যাটে সেভ করবেন?") },
+            text = { Text("PDF অথবা JPG নির্বাচন করুন। একাধিক পেজের JPG সেভ করলে ZIP ফাইলে সব পেজ থাকবে।") },
+            confirmButton = { TextButton(onClick = { onExportChoice("pdf") }) { Text("PDF") } },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { onExportChoice("jpg") }) { Text("JPG") }
+                    TextButton(onClick = onDismissExport) { Text("বাতিল") }
+                }
+            }
+        )
+    }
     var bangla by remember { mutableStateOf(true) }
     Surface(modifier = Modifier.fillMaxSize(), color = Page) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -302,7 +379,7 @@ private fun ScannerHome(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(if (bangla) "আমার ডকুমেন্ট" else "My Documents", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Navy)
-                    Text(if (bangla) "PDF ও JPG ফাইল" else "PDF and JPG files", fontSize = 12.sp, color = Color.Gray)
+                    Text(if (bangla) "প্রতিটি স্ক্যান একটি ডকুমেন্ট" else "One document per scan", fontSize = 12.sp, color = Color.Gray)
                 }
                 Text("${documents.size} Files", color = Blue, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
             }
