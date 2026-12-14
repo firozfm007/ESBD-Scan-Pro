@@ -1,6 +1,9 @@
 package com.esolutionbd.esbdscanpro
 
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -31,6 +34,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
@@ -82,7 +86,7 @@ class MainActivity : ComponentActivity() {
                     val pageDir = File(docs, ".ESBD_Scan_$stamp").apply { mkdirs() }
                     scan.pages?.forEachIndexed { index, page ->
                         val jpgFile = File(pageDir, "Page_${index + 1}.jpg")
-                        copyUriToFile(page.imageUri, jpgFile)
+                        saveScanPage(page.imageUri, jpgFile)
                     }
                     saved = true
                 }
@@ -161,6 +165,37 @@ class MainActivity : ComponentActivity() {
         contentResolver.openInputStream(uri)?.use { input ->
             FileOutputStream(destination).use { output -> input.copyTo(output) }
         } ?: throw IllegalStateException("ফাইল পড়া যায়নি")
+    }
+
+    // Preserve the scanner's full pixel dimensions and JPEG quality while normalizing EXIF rotation.
+    private fun saveScanPage(uri: Uri, destination: File) {
+        val raw = File(cacheDir, "scan_raw_${System.currentTimeMillis()}.jpg")
+        copyUriToFile(uri, raw)
+        val bitmap = BitmapFactory.decodeFile(raw.absolutePath)
+            ?: throw IllegalStateException("স্ক্যানের ছবি পড়া যায়নি")
+        val exif = ExifInterface(raw.absolutePath)
+        val orientation = exif.getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL
+        )
+        val degrees = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        val corrected = if (degrees != 0f) {
+            val matrix = Matrix().apply { postRotate(degrees) }
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        } else bitmap
+        FileOutputStream(destination).use { output ->
+            if (!corrected.compress(Bitmap.CompressFormat.JPEG, 100, output)) {
+                throw IllegalStateException("উচ্চমানের JPG তৈরি করা যায়নি")
+            }
+        }
+        if (corrected !== bitmap) corrected.recycle()
+        bitmap.recycle()
+        raw.delete()
     }
 
     private fun startScan() {
