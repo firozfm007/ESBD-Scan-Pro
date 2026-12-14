@@ -61,6 +61,16 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
+import com.google.firebase.Firebase
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.GenerativeBackend
+import com.google.firebase.ai.type.content
+import com.google.firebase.FirebaseApp
+import com.google.firebase.appcheck.FirebaseAppCheck
+import com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory
+import com.google.firebase.appcheck.playintegrity.PlayIntegrityAppCheckProviderFactory
 
 private val Navy = Color(0xFF102B55)
 private val Blue = Color(0xFF2563EB)
@@ -155,6 +165,15 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        try {
+            FirebaseApp.initializeApp(this)
+            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                if (BuildConfig.DEBUG) DebugAppCheckProviderFactory.getInstance()
+                else PlayIntegrityAppCheckProviderFactory.getInstance()
+            )
+        } catch (e: Exception) {
+            scanMessage = "Firebase প্রস্তুত করা যায়নি: ${e.localizedMessage ?: "Unknown error"}"
+        }
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Blue, background = Page)) {
                 ScannerHome(
@@ -197,26 +216,69 @@ class MainActivity : ComponentActivity() {
 
     private fun analyzeImage(uri: Uri) {
         aiBusy = true
-        aiError = ""
+        aiError = "ছবি বিশ্লেষণ শুরু হচ্ছে..."
         aiLabels = emptyList()
+
+        // Keep the fast on-device labels as a local fallback.
         try {
             val image = InputImage.fromFilePath(this, uri)
-            val labeler = ImageLabeling.getClient(ImageLabelerOptions.Builder().setConfidenceThreshold(0.35f).build())
+            val labeler = ImageLabeling.getClient(
+                ImageLabelerOptions.Builder().setConfidenceThreshold(0.35f).build()
+            )
             labeler.process(image)
                 .addOnSuccessListener { labels ->
-                    aiLabels = labels.sortedByDescending { it.confidence }.take(8).map { it.text to it.confidence }
-                    if (aiLabels.isEmpty()) aiError = "ছবিতে পরিচিত কোনো বস্তু শনাক্ত করা যায়নি।"
-                    aiBusy = false
+                    aiLabels = labels.sortedByDescending { it.confidence }
+                        .take(8).map { it.text to it.confidence }
                     labeler.close()
                 }
-                .addOnFailureListener { e ->
-                    aiError = e.localizedMessage ?: "ছবি বিশ্লেষণ করা যায়নি।"
-                    aiBusy = false
-                    labeler.close()
+                .addOnFailureListener { labeler.close() }
+        } catch (_: Exception) { }
+
+        // Cloud image understanding: detailed object/plant identification and multilingual explanation.
+        lifecycleScope.launch {
+            try {
+                val bitmap = contentResolver.openInputStream(uri)?.use { input ->
+                    BitmapFactory.decodeStream(input)
+                } ?: throw IllegalStateException("ছবিটি খোলা যায়নি")
+                val scaled = if (bitmap.width > 1400 || bitmap.height > 1400) {
+                    val ratio = minOf(1400f / bitmap.width, 1400f / bitmap.height)
+                    Bitmap.createScaledBitmap(
+                        bitmap,
+                        (bitmap.width * ratio).toInt().coerceAtLeast(1),
+                        (bitmap.height * ratio).toInt().coerceAtLeast(1),
+                        true
+                    )
+                } else bitmap
+                val output = java.io.ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 85, output)
+                if (scaled !== bitmap) scaled.recycle()
+                bitmap.recycle()
+
+                val model = Firebase.ai(
+                    backend = GenerativeBackend.googleAI(),
+                    useLimitedUseAppCheckTokens = true
+                ).generativeModel("gemini-3.6-flash")
+
+                val prompt = content {
+                    text(
+                        "Analyze this image carefully. Identify the main object. If it is a plant, " +
+                        "try to identify the exact plant/species and distinguish similar varieties; " +
+                        "state uncertainty instead of guessing. If it is a document or book, " +
+                        "transcribe all clearly visible text and summarize it. Otherwise describe " +
+                        "the object, visible details and likely use. Reply in Bengali first, then " +
+                        "English. Keep the answer useful and factual."
+                    )
+                    inlineData(output.toByteArray(), "image/jpeg")
                 }
-        } catch (e: Exception) {
-            aiError = e.localizedMessage ?: "ছবি খোলা যায়নি।"
-            aiBusy = false
+                val response = model.generateContent(prompt)
+                val answer = response.text?.trim().orEmpty()
+                aiError = if (answer.isNotBlank()) "Gemini AI বিশ্লেষণ:\n\n$answer"
+                    else "Gemini AI কোনো উত্তর দেয়নি।"
+            } catch (e: Exception) {
+                aiError = "Gemini AI সংযোগ ব্যর্থ: ${e.localizedMessage ?: "ইন্টারনেট বা App Check পরীক্ষা করুন"}"
+            } finally {
+                aiBusy = false
+            }
         }
     }
 
