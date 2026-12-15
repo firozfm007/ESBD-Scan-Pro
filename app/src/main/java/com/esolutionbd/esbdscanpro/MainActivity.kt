@@ -67,6 +67,7 @@ import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.whenResumed
 import kotlinx.coroutines.launch
 import com.google.firebase.Firebase
 import com.google.firebase.ai.ai
@@ -232,7 +233,13 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-        if (!cameraPermissionGranted) cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        lifecycleScope.launch {
+            lifecycle.whenResumed {
+                if (!cameraPermissionGranted) {
+                    cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                }
+            }
+        }
     }
 
     private fun ensureFirebaseReady(): Boolean {
