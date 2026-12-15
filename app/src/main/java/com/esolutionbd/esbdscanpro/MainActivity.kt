@@ -559,8 +559,13 @@ class MainActivity : ComponentActivity() {
 
     private fun deleteFile(file: File) {
         if (file.delete()) {
+            if (file.extension.equals("pdf", true)) {
+                File(documentsDir(), ".${file.nameWithoutExtension}").deleteRecursively()
+            }
             refreshDocuments++
-            scanMessage = "ফাইল মুছে ফেলা হয়েছে।"
+            scanMessage = "ফাইল ও সংশ্লিষ্ট পৃষ্ঠা মুছে ফেলা হয়েছে।"
+        } else {
+            scanMessage = "ফাইল মুছে ফেলা যায়নি।"
         }
     }
 }
