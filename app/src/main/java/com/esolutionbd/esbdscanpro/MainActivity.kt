@@ -498,6 +498,16 @@ class MainActivity : ComponentActivity() {
                 .let { if (it.lowercase(Locale.US).endsWith(".pdf")) it else "$it.pdf" }
             val destination = File(documentsDir(), "${System.currentTimeMillis()}_$safeName")
             copyUriToFile(uri, destination)
+            try {
+                ParcelFileDescriptor.open(destination, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+                    PdfRenderer(descriptor).use { renderer ->
+                        if (renderer.pageCount < 1) throw IllegalArgumentException("PDF-এ কোনো পৃষ্ঠা নেই")
+                    }
+                }
+            } catch (e: Exception) {
+                destination.delete()
+                throw IllegalArgumentException("ফাইলটি বৈধ বা খোলার উপযোগী PDF নয়: ${e.localizedMessage ?: "অজানা সমস্যা"}")
+            }
             refreshDocuments++
             scanMessage = "PDF অ্যাপে যুক্ত হয়েছে: $safeName"
         } catch (e: Exception) {
@@ -906,9 +916,11 @@ private fun PdfPagePreview(file: File, pageIndex: Int) {
                 ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
                     PdfRenderer(descriptor).use { renderer ->
                         renderer.openPage(pageIndex).use { page ->
-                            val targetWidth = 1000
-                            val targetHeight = (targetWidth.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
-                            Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888).also { image ->
+                            // Keep preview bitmaps small to avoid out-of-memory crashes on large/scanned PDFs.
+                            val targetWidth = minOf(800, page.width.coerceAtLeast(1))
+                            val scale = targetWidth.toFloat() / page.width.coerceAtLeast(1)
+                            val targetHeight = (page.height * scale).toInt().coerceIn(1, 1200)
+                            Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.RGB_565).also { image ->
                                 image.eraseColor(android.graphics.Color.WHITE)
                                 page.render(image, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                             }
