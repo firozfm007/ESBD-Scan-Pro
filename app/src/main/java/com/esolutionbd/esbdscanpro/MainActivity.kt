@@ -331,43 +331,76 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun readPdfText(file: File) {
+        if (textBusy) return
         textBusy = true
         extractedText = ""
-        Thread {
+        lifecycleScope.launch(Dispatchers.IO) {
             val output = StringBuilder()
+            var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
             try {
+                recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                val model = Firebase.ai(backend = GenerativeBackend.googleAI())
+                    .generativeModel("gemini-2.5-flash")
                 ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
                     PdfRenderer(descriptor).use { renderer ->
-                        val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-                        for (index in 0 until renderer.pageCount) {
+                        val totalPages = renderer.pageCount
+                        for (index in 0 until totalPages) {
                             val pageBitmap = renderer.openPage(index).use { page ->
-                                val w = 1800
-                                val h = (w.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
-                                Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { bmp ->
+                                val width = 1400
+                                val height = (width.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
+                                Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
                                     bmp.eraseColor(android.graphics.Color.WHITE)
                                     page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
                                 }
                             }
-                            val latch = java.util.concurrent.CountDownLatch(1)
+                            var latinText = ""
+                            try {
+                                val latch = java.util.concurrent.CountDownLatch(1)
+                                recognizer.process(InputImage.fromBitmap(pageBitmap, 0))
+                                    .addOnSuccessListener { latinText = it.text }
+                                    .addOnCompleteListener { latch.countDown() }
+                                if (!latch.await(45, java.util.concurrent.TimeUnit.SECONDS)) latinText = ""
+                            } catch (_: Exception) { }
+
                             var pageText = ""
-                            recognizer.process(InputImage.fromBitmap(pageBitmap, 0))
-                                .addOnSuccessListener { pageText = it.text }
-                                .addOnCompleteListener { latch.countDown() }
-                            latch.await(60, java.util.concurrent.TimeUnit.SECONDS)
-                            output.append("\n--- Page ${index + 1} ---\n").append(pageText).append("\n")
+                            try {
+                                val bytes = java.io.ByteArrayOutputStream().use { stream ->
+                                    pageBitmap.compress(Bitmap.CompressFormat.JPEG, 82, stream)
+                                    stream.toByteArray()
+                                }
+                                val prompt = content {
+                                    text(
+                                        "Extract all readable text from this document page exactly. " +
+                                        "Preserve Bengali and English, numbers, punctuation, headings, " +
+                                        "line order and paragraph breaks. Do not summarize, translate, " +
+                                        "explain or invent missing text. Return only extracted text. " +
+                                        "If no text is readable, return [No readable text]."
+                                    )
+                                    inlineData(bytes, "image/jpeg")
+                                }
+                                pageText = model.generateContent(prompt).text?.trim().orEmpty()
+                            } catch (_: Exception) {
+                                pageText = latinText
+                            }
+                            if (pageText.isBlank() || pageText == "[No readable text]") pageText = latinText
+                            output.append("\n--- পৃষ্ঠা ${index + 1}/$totalPages ---\n")
+                                .append(pageText.ifBlank { "[কোনো লেখা শনাক্ত হয়নি]" })
+                                .append("\n")
                             pageBitmap.recycle()
+                            withContext(Dispatchers.Main) { extractedText = output.toString() }
                         }
-                        recognizer.close()
                     }
                 }
             } catch (e: Exception) {
-                output.append("\nপড়া যায়নি: ").append(e.localizedMessage ?: "Unknown error")
+                output.append("\nপড়তে সমস্যা হয়েছে: ").append(e.localizedMessage ?: "অজানা ত্রুটি")
+            } finally {
+                recognizer?.close()
             }
-            runOnUiThread {
+            withContext(Dispatchers.Main) {
                 extractedText = if (output.isBlank()) "কোনো লেখা শনাক্ত হয়নি।" else output.toString()
                 textBusy = false
             }
-        }.start()
+        }
     }
 
     private fun documentsDir(): File = File(filesDir, "Scans").apply { mkdirs() }
