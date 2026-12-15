@@ -594,6 +594,7 @@ private fun ScannerHome(
     onExportChoice: (String) -> Unit,
     onDismissExport: () -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     if (aiBusy || aiLabels.isNotEmpty() || aiError.isNotBlank()) {
         AlertDialog(
             onDismissRequest = onDismissAi,
@@ -623,7 +624,13 @@ private fun ScannerHome(
                 else {
                     val scrollState = androidx.compose.foundation.rememberScrollState()
                     Column {
-                        TextButton(onClick = { onSpeak(extractedText) }) { Text("লেখা শুনুন") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { onSpeak(extractedText) }) { Text("লেখা শুনুন") }
+                            TextButton(onClick = {
+                                val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                                clipboard.setPrimaryClip(android.content.ClipData.newPlainText("ESBD Scan Pro OCR", extractedText))
+                            }) { Text("সব কপি করুন") }
+                        }
                         SelectionContainer {
                             Text(extractedText, modifier = Modifier.heightIn(max = 420.dp).verticalScroll(scrollState))
                         }
