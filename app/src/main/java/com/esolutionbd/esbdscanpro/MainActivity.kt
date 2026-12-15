@@ -160,15 +160,14 @@ class MainActivity : ComponentActivity() {
         if (uri != null) analyzeImage(uri)
     }
 
-    private val cameraCapture = registerForActivityResult(ActivityResultContracts.TakePicturePreview()) { bitmap ->
-        if (bitmap != null) {
-            try {
-                val imageFile = File(cacheDir, "camera_ai_${System.currentTimeMillis()}.jpg")
-                FileOutputStream(imageFile).use { bitmap.compress(Bitmap.CompressFormat.JPEG, 92, it) }
-                analyzeImage(Uri.fromFile(imageFile))
-            } catch (e: Exception) {
-                aiError = "ক্যামেরার ছবি সংরক্ষণ করা যায়নি: " + (e.localizedMessage ?: "ত্রুটি")
-            }
+    private var pendingCameraFile: File? = null
+    private val cameraCapture = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val imageFile = pendingCameraFile
+        pendingCameraFile = null
+        if (success && imageFile != null && imageFile.exists() && imageFile.length() > 0L) {
+            analyzeImage(Uri.fromFile(imageFile))
+        } else {
+            aiError = "ক্যামেরায় ছবি তোলা যায়নি। আবার চেষ্টা করুন।"
         }
     }
 
@@ -208,7 +207,7 @@ class MainActivity : ComponentActivity() {
                             ?.sortedByDescending { it.lastModified() } ?: emptyList()
                     },
                     onScan = ::startScan,
-                    onAiCamera = { cameraCapture.launch(null) },
+                    onAiCamera = ::launchCamera,
                     onAiGallery = { imagePicker.launch("image/*") },
                     onSpeak = ::speakText,
                     aiLabels = aiLabels,
@@ -237,6 +236,18 @@ class MainActivity : ComponentActivity() {
                     onDismissExport = { pendingExport = null; exportMode = "" }
                 )
             }
+        }
+    }
+
+    private fun launchCamera() {
+        try {
+            val file = File(cacheDir, "camera_ai_${System.currentTimeMillis()}.jpg")
+            pendingCameraFile = file
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
+            cameraCapture.launch(uri)
+        } catch (e: Exception) {
+            pendingCameraFile = null
+            aiError = "ক্যামেরা চালু করা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}"
         }
     }
 
@@ -736,7 +747,7 @@ private fun DocumentRow(
 
 @Composable
 private fun PdfPreviewDialog(file: File, onDismiss: () -> Unit, onReadText: (File) -> Unit) {
-    var pageBitmaps by remember(file) { mutableStateOf<List<Bitmap>>(emptyList()) }
+    var pageCount by remember(file) { mutableIntStateOf(0) }
     var loading by remember(file) { mutableStateOf(true) }
     var error by remember(file) { mutableStateOf<String?>(null) }
 
@@ -745,27 +756,14 @@ private fun PdfPreviewDialog(file: File, onDismiss: () -> Unit, onReadText: (Fil
         error = null
         val result = withContext(Dispatchers.IO) {
             try {
-                val pages = mutableListOf<Bitmap>()
                 ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-                    PdfRenderer(descriptor).use { renderer ->
-                        for (index in 0 until renderer.pageCount) {
-                            renderer.openPage(index).use { page ->
-                                val targetWidth = 1400
-                                val targetHeight = (targetWidth.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
-                                val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
-                                bitmap.eraseColor(android.graphics.Color.WHITE)
-                                page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                pages.add(bitmap)
-                            }
-                        }
-                    }
-                }
-                Pair(pages.toList(), null as String?)
+                    PdfRenderer(descriptor).use { renderer -> renderer.pageCount }
+                } to null
             } catch (e: Exception) {
-                Pair(emptyList(), e.localizedMessage ?: "PDF খোলা যায়নি")
+                0 to (e.localizedMessage ?: "PDF খোলা যায়নি")
             }
         }
-        pageBitmaps = result.first
+        pageCount = result.first
         error = result.second
         loading = false
     }
@@ -786,7 +784,7 @@ private fun PdfPreviewDialog(file: File, onDismiss: () -> Unit, onReadText: (Fil
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(file.name, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                        Text(if (pageBitmaps.isNotEmpty()) "${pageBitmaps.size} পৃষ্ঠা" else "PDF Preview", color = Color(0xFFD8E5F8), fontSize = 12.sp)
+                        Text(if (pageCount > 0) "$pageCount পৃষ্ঠা" else "PDF Preview", color = Color(0xFFD8E5F8), fontSize = 12.sp)
                     }
                     TextButton(onClick = { onReadText(file) }) { Text("লেখা পড়ুন", color = Color.White) }
                     TextButton(onClick = onDismiss) { Text("বন্ধ", color = Color.White) }
@@ -807,25 +805,66 @@ private fun PdfPreviewDialog(file: File, onDismiss: () -> Unit, onReadText: (Fil
                         contentPadding = PaddingValues(10.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(pageBitmaps.size) { index ->
-                            Column {
-                                Text("পৃষ্ঠা ${index + 1}", color = Navy, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                Spacer(Modifier.height(5.dp))
-                                Card(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(6.dp),
-                                    colors = CardDefaults.cardColors(containerColor = Color.White)
-                                ) {
-                                    Image(
-                                        bitmap = pageBitmaps[index].asImageBitmap(),
-                                        contentDescription = "PDF page ${index + 1}",
-                                        modifier = Modifier.fillMaxWidth(),
-                                        contentScale = ContentScale.FillWidth
-                                    )
-                                }
+                        items(pageCount) { index ->
+                            PdfPagePreview(file = file, pageIndex = index)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfPagePreview(file: File, pageIndex: Int) {
+    var bitmap by remember(file, pageIndex) { mutableStateOf<Bitmap?>(null) }
+    var error by remember(file, pageIndex) { mutableStateOf(false) }
+
+    LaunchedEffect(file, pageIndex) {
+        val rendered = withContext(Dispatchers.IO) {
+            try {
+                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+                    PdfRenderer(descriptor).use { renderer ->
+                        renderer.openPage(pageIndex).use { page ->
+                            val targetWidth = 1000
+                            val targetHeight = (targetWidth.toFloat() * page.height / page.width).toInt().coerceAtLeast(1)
+                            Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888).also { image ->
+                                image.eraseColor(android.graphics.Color.WHITE)
+                                page.render(image, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                             }
                         }
                     }
+                }
+            } catch (_: Exception) { null }
+        }
+        if (rendered == null) error = true else bitmap = rendered
+    }
+
+    DisposableEffect(bitmap) {
+        onDispose {
+            bitmap?.recycle()
+            bitmap = null
+        }
+    }
+
+    Column {
+        Text("পৃষ্ঠা ${pageIndex + 1}", color = Navy, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(5.dp))
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(6.dp),
+            colors = CardDefaults.cardColors(containerColor = Color.White)
+        ) {
+            when {
+                bitmap != null -> Image(
+                    bitmap = bitmap!!.asImageBitmap(),
+                    contentDescription = "PDF page ${pageIndex + 1}",
+                    modifier = Modifier.fillMaxWidth(),
+                    contentScale = ContentScale.FillWidth
+                )
+                error -> Text("এই পৃষ্ঠা দেখানো যাচ্ছে না।", modifier = Modifier.padding(16.dp), color = Color.Red)
+                else -> Box(Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(color = Blue)
                 }
             }
         }
