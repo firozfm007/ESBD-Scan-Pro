@@ -1,6 +1,8 @@
 package com.esolutionbd.esbdscanpro
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -49,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import androidx.core.content.ContextCompat
 import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
@@ -91,6 +94,15 @@ class MainActivity : ComponentActivity() {
     private var extractedText by mutableStateOf("")
     private var textBusy by mutableStateOf(false)
     private var tts: TextToSpeech? = null
+    private var firebaseReady = false
+    private var cameraPermissionGranted by mutableStateOf(false)
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        cameraPermissionGranted = granted
+        scanMessage = if (granted) "ক্যামেরা ব্যবহারের অনুমতি দেওয়া হয়েছে।" else "ক্যামেরা ব্যবহার করতে Camera permission প্রয়োজন। Settings থেকে অনুমতি দিন।"
+    }
 
     private val scanner by lazy {
         val options = GmsDocumentScannerOptions.Builder()
@@ -179,24 +191,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        tts = TextToSpeech(this) { status ->
-            if (status == TextToSpeech.SUCCESS) tts?.language = Locale("bn", "BD")
-        }
-        try {
-            FirebaseApp.initializeApp(this)
-            val appCheckFactory: AppCheckProviderFactory =
-                if (BuildConfig.DEBUG) {
-                    val factoryClass = Class.forName(
-                        "com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory"
-                    )
-                    factoryClass.getMethod("getInstance").invoke(null) as AppCheckProviderFactory
-                } else {
-                    PlayIntegrityAppCheckProviderFactory.getInstance()
-                }
-            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(appCheckFactory)
-        } catch (e: Exception) {
-            scanMessage = "Firebase প্রস্তুত করা যায়নি: ${e.localizedMessage ?: "Unknown error"}"
-        }
+        cameraPermissionGranted = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         setContent {
             MaterialTheme(colorScheme = lightColorScheme(primary = Blue, background = Page)) {
                 ScannerHome(
@@ -237,9 +232,32 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+        if (!cameraPermissionGranted) cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+
+    private fun ensureFirebaseReady(): Boolean {
+        if (firebaseReady) return true
+        return try {
+            FirebaseApp.initializeApp(this)
+            val appCheckFactory: AppCheckProviderFactory = if (BuildConfig.DEBUG) {
+                val factoryClass = Class.forName("com.google.firebase.appcheck.debug.DebugAppCheckProviderFactory")
+                factoryClass.getMethod("getInstance").invoke(null) as AppCheckProviderFactory
+            } else PlayIntegrityAppCheckProviderFactory.getInstance()
+            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(appCheckFactory)
+            firebaseReady = true
+            true
+        } catch (e: Exception) {
+            aiError = "Firebase প্রস্তুত করা যায়নি: ${e.localizedMessage ?: "ত্রুটি"}"
+            false
+        }
     }
 
     private fun launchCamera() {
+        if (!cameraPermissionGranted) {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+            aiError = "ক্যামেরা ব্যবহারের অনুমতি দিন, তারপর আবার চেষ্টা করুন।"
+            return
+        }
         try {
             val file = File(cacheDir, "camera_ai_${System.currentTimeMillis()}.jpg")
             pendingCameraFile = file
@@ -252,7 +270,15 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun speakText(value: String) {
-        if (value.isNotBlank()) tts?.speak(value, TextToSpeech.QUEUE_FLUSH, null, "esbd_speech")
+        if (value.isBlank()) return
+        if (tts == null) {
+            tts = TextToSpeech(this) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts?.language = Locale("bn", "BD")
+                    tts?.speak(value, TextToSpeech.QUEUE_FLUSH, null, "esbd_speech")
+                }
+            }
+        } else tts?.speak(value, TextToSpeech.QUEUE_FLUSH, null, "esbd_speech")
     }
 
     override fun onDestroy() {
@@ -285,6 +311,7 @@ class MainActivity : ComponentActivity() {
         // Cloud image understanding: detailed object/plant identification and multilingual explanation.
         lifecycleScope.launch {
             try {
+                if (!ensureFirebaseReady()) throw IllegalStateException(aiError)
                 val bitmap = contentResolver.openInputStream(uri)?.use { input ->
                     BitmapFactory.decodeStream(input)
                 } ?: throw IllegalStateException("ছবিটি খোলা যায়নি")
@@ -338,6 +365,7 @@ class MainActivity : ComponentActivity() {
             val output = StringBuilder()
             var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
             try {
+                if (!ensureFirebaseReady()) throw IllegalStateException(aiError)
                 recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
                 val model = Firebase.ai(backend = GenerativeBackend.googleAI())
                     .generativeModel("gemini-2.5-flash")
